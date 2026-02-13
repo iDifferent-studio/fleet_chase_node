@@ -1,22 +1,18 @@
 import sys
 import uuid
-import argparse
 import json
-import asyncio
 import yaml
 import numpy as np
 
 import rclpy
 from rclpy.node import Node
 from rclpy.parameter import Parameter
-from rclpy.qos import qos_profile_system_default
 from rclpy.qos import QoSProfile
 from rclpy.qos import QoSHistoryPolicy as History
 from rclpy.qos import QoSDurabilityPolicy as Durability
 from rclpy.qos import QoSReliabilityPolicy as Reliability
 
 from rmf_task_msgs.msg import ApiRequest, ApiResponse
-from rmf_fleet_msgs.msg import RobotState
 from rmf_fleet_msgs.msg import FleetState
 
 import random
@@ -30,14 +26,12 @@ class chase_node_class(Node):
 
         self.use_sim_time = True
 
-        self.response = asyncio.Future()
-
         self.transient_qos = QoSProfile(
             history=History.KEEP_LAST,
             depth=1,
             reliability=Reliability.RELIABLE,
             durability=Durability.TRANSIENT_LOCAL)
-
+ 
         self.fleet_states_subscription = self.create_subscription(
             FleetState,
             'fleet_states',
@@ -55,19 +49,25 @@ class chase_node_class(Node):
             self.transient_qos)
         
         self.task_publisher = self.create_publisher(ApiRequest, 'task_api_requests', self.transient_qos)
+        self.msg_id = uuid.uuid4()
         
         timer_period = 2.0  # seconds
         self.timer = self.create_timer(timer_period, self.timer_callback)
 
         self.free_robot_list = []
+        self.ongoing_task_dic = {} #{'task_id':'robot_name',task_id':'robot_name',task_id':'robot_name'...}
+        self.pending_task_list = [] #[msg,msg,msg....]
+        self.cancelling_task_dic = {} #{'task_id':'cancel_request_id',task_id':'cancel_request_id',task_id':'cancel_request_id'...}
 
-        with open('/home/a/rmf_maps/simulation/nav_graph/0.yaml', 'r') as file:
+        with open('/home/user/rmf_wakayama-u-farm-123/0.yaml', 'r') as file:
             nav_graph_data = yaml.safe_load(file)
 
-        self.vertices_dict = {vertex[2]['name']: [vertex[0], vertex[1]] for vertex in nav_graph_data['levels']['iwadefarm']['vertices']}
+        self.vertices_dict = {vertex[2]['name']: [vertex[0], vertex[1]] for vertex in nav_graph_data['levels']['wakayama-u']['vertices']}
         self.vertices_list = list(self.vertices_dict.items())
 
         self.target_position = None
+
+        self.first_task_sent = False
 
     def fleet_state_callback(self, msg):
         for item in msg.robots:
@@ -75,6 +75,9 @@ class chase_node_class(Node):
             if item.task_id == '':
                 if not exists: 
                     self.free_robot_list.append(item)
+                    if len(self.ongoing_task_dic) != 0:
+                        task_id_to_delete = [task_id for task_id, robot_name in self.ongoing_task_dic.items() if robot_name == item.name]
+                        del self.ongoing_task_dic[task_id_to_delete[-1]]
             else:
                 if exists:
                     self.free_robot_list = list(filter(lambda obj: obj.name != item.name, self.free_robot_list))
@@ -88,39 +91,57 @@ class chase_node_class(Node):
         for item in self.free_robot_list:
             self.get_logger().info(item.name)
         self.get_logger().info(' ')
+        self.get_logger().info('on goning task: ')
+        if len(self.ongoing_task_dic) != 0:
+            for task, robot in self.ongoing_task_dic.items():
+                self.get_logger().info(f"{task}")
+        self.get_logger().info(' ')
+        self.get_logger().info('on cancelling task: ')
+        if len(self.cancelling_task_dic) != 0:
+            for task, req_id in self.cancelling_task_dic.items():
+                self.get_logger().info(f"{task}")
+        self.get_logger().info('----------------------------------')
 
         if self.target_position != None:
-            self.get_logger().info('get it!')
+            if len(self.ongoing_task_dic) == 0:
+                self.get_logger().info('get it!')
 
-            names = list(self.vertices_dict.keys())
-            coordinates = np.array(list(self.vertices_dict.values()))
-            squared_distances = np.sum((coordinates - np.array(self.target_position)) ** 2, axis=1)
-            min_index = np.argmin(squared_distances)
-            sorted_indices = np.argsort(squared_distances)
+                names = list(self.vertices_dict.keys())
+                coordinates = np.array(list(self.vertices_dict.values()))
+                squared_distances = np.sum((coordinates - np.array(self.target_position)) ** 2, axis=1)
+                min_index = np.argmin(squared_distances)
+                sorted_indices = np.argsort(squared_distances)
 
-            i = 0
-            for item in self.free_robot_list:
-                self.task_requester(
-                    fleet = 'tinyRobot',
-                    robot = item.name,
-                    places = [names[sorted_indices[i]]],
-                    rounds = 1,
-                    starttime = 0)
-                i = i + 1 
-            
-            self.target_position = None
+                closest_robot = [None,None]
+                for i in range(0,2): #only cloest two waypoint
+                    goal_position = np.array(list(self.vertices_dict[names[sorted_indices[i]]]))
 
-        # for item in self.free_robot_list:
-        #     self.task_requester(
-        #         fleet = 'tinyRobot',
-        #         robot = item.name,
-        #         places = [random.choice(self.vertices_list)[0]],
-        #         rounds = 1,
-        #         starttime = 0)
+                    min_distance = float('inf')
+                    for item in self.free_robot_list:
+                        if item.name in closest_robot :
+                            continue
+                        robot_position = np.array([item.location.x,item.location.y])
+                        distance = np.linalg.norm(robot_position - goal_position)
+                        if distance < min_distance:
+                            min_distance = distance
+                            closest_robot[i] = item.name
+                    if closest_robot[i]:
+                        self.chase_task_requester(
+                            fleet = 'agilex_fleet',
+                            robot = closest_robot[i],
+                            places = [names[sorted_indices[i]]],
+                            rounds = 1,
+                            starttime = 0)
 
+                self.target_position = None
+            else:
+                if len(self.cancelling_task_dic) != len(self.ongoing_task_dic):
+                    self.get_logger().info("cancel on going task\n")
+                    for task_id, robot_name in self.ongoing_task_dic.items():
+                        self.cancel_task_requester(task_id)
 
-
-    def task_requester(self, robot, fleet, starttime, places, rounds):
+#-----------------------------------------------------------------------------------#
+    def chase_task_requester(self, robot, fleet, starttime, places, rounds):
         # enable ros sim time
         if self.use_sim_time:
             self.get_logger().info("Using Sim Time")
@@ -129,7 +150,7 @@ class chase_node_class(Node):
 
         # Construct task
         msg = ApiRequest()
-        msg.request_id = "patrol_" + str(uuid.uuid4())
+        msg.request_id = "patrol_chase_" + str(uuid.uuid4())
         payload = {}
 
         if robot and fleet:
@@ -166,10 +187,38 @@ class chase_node_class(Node):
 
         print(f"Json msg payload: \n{json.dumps(payload, indent=2)}")
         self.task_publisher.publish(msg)
+
+        self.first_task_sent = True
+
+        #self.pending_task_list.append(msg)
+
+    def cancel_task_requester(self, task_id):
+        # Construct task
+        msg = ApiRequest()
+        msg.request_id = "cancel_task_" + str(uuid.uuid4())
+        payload = {}
+        payload['type'] = 'cancel_task_request'
+        payload['task_id'] = task_id
+
+        msg.json_msg = json.dumps(payload)
+        print(f"Json msg payload: \n{json.dumps(payload, indent=2)}")
+        self.task_publisher.publish(msg)
+
+        self.cancelling_task_dic[task_id] = str(msg.request_id)
+#-----------------------------------------------------------------------------------#
     
     def receive_response(self, response_msg: ApiResponse):
-            if response_msg.request_id == "patrol_" + str(uuid.uuid4()):
-                self.response.set_result(json.loads(response_msg.json_msg))
+        print(f'Got response:\n{response_msg}')
+        if self.first_task_sent: #to prevent unwanted msg
+            if "patrol_chase" in response_msg.request_id:
+                self.ongoing_task_dic[response_msg.request_id] = json.loads(response_msg.json_msg).get('state').get('assigned_to').get('name')
+                print("assign task complete\n")
+            if "cancel_task" in response_msg.request_id:
+                task_id_to_delete = [task_id for task_id, cancel_request_id in self.cancelling_task_dic.items() if cancel_request_id == response_msg.request_id]
+                del self.ongoing_task_dic[task_id_to_delete[0]]
+                del self.cancelling_task_dic[task_id_to_delete[0]]
+                print("cancel task complete\n")
+        
 
 def main(argv=sys.argv):
     rclpy.init(args=sys.argv)
