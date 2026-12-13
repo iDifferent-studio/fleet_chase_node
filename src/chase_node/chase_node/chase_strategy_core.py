@@ -7,11 +7,24 @@ class ChaseStrategyCore:
         self, logger,
         vertices_dict, chase_zone, 
         target_threshold, target_invade_time_threshold, 
-        free_robot_list, ongoing_task_dic, cancelling_task_dic, target_position, 
+        free_robot_list, ongoing_task_dic, cancelling_task_dic,  target_list, #target_position,
         chase_task_requester, cancel_task_requester
     ):    
         self.free_robot_list = []
+        # dictionary of ongoing tasks
+        # structure:
+        # task_id:
+        #   {
+        #    'robot_name': str,
+        #    'goal_place': str
+        #   }
         self.ongoing_task_dic = {} #{'task_id':{'robot_name','goal_place'},'task_id':{'robot_name','goal_place'}...}
+        # dictionary of ongoing tasks
+        # structure:
+        # task_id:
+        #   {
+        #    'cancel_request_id': str
+        #   }
         self.cancelling_task_dic = {} #{'task_id':'cancel_request_id',task_id':'cancel_request_id',task_id':'cancel_request_id'...}
         self.target_position = [None, None]
         self.get_logger = logger
@@ -21,7 +34,17 @@ class ChaseStrategyCore:
         self.free_robot_list = free_robot_list      
         self.ongoing_task_dic = ongoing_task_dic    
         self.cancelling_task_dic = cancelling_task_dic
-        self.target_position = target_position
+        #self.target_position = target_position
+
+        # dictionary of valid targets
+        # structure: 
+        # target_id: 
+        #   {
+        #    'pose': [x, y],
+        #    'is_chased': bool, 
+        #    'last_seen': rclpy.time.Time
+        #   }
+        self.target_list = target_list
 
         self.chase_zone = chase_zone
         self.vertices_dict = vertices_dict
@@ -29,6 +52,9 @@ class ChaseStrategyCore:
         self.target_invade_time_threshold = target_invade_time_threshold
 
         self.target_invade_time = 0
+        self.active_target_id = None
+        self.target_position = []
+        # self.non_active_target_ids = []
         states = ['standby','ambush', 'chasing', 'cancelling']
         transitions = [
             {'trigger': 'start_ambush',    'source': 'standby',    'dest': 'ambush',    'conditions': 'standby_to_ambush_conditions'},
@@ -46,79 +72,93 @@ class ChaseStrategyCore:
             ignore_invalid_triggers=True
         )
 #-----------------------------------------------------------------------------------#
+    def select_target(self, mmw_targets):
+        if self.active_target_id is not None: # if there is an active target, return it if it still exists
+            target = mmw_targets.get(self.active_target_id)
+            if target is not None:
+                return target['pose']
+
+        self.active_target_id = None
+
+        for target_id, target in mmw_targets.items(): # find the first target stepping into the chase zone
+            if self.chase_zone.contains(Point(target['pose'])):
+                self.active_target_id = target_id
+                return target['pose']
+
+        return None
+#-----------------------------------------------------------------------------------#
     def standby_to_ambush_conditions(self):
-        # if len(self.cancelling_task_dic) == 0:
-        if self.target_position[0] is not None:
-            self.get_logger().info('get target position: ' + str(self.target_position[0]))
-            if self.chase_zone.contains(Point(self.target_position[0])):
-                self.get_logger().info('a target just invade chase zone, start ambush timer')
-                self.target_position[1] = self.target_position[0]
-                self.target_position[0] = None
-                return True    
-        self.target_position[0] = None
+        target = self.select_target(self.target_list)
+        if target is not None:
+            self.get_logger().info('get target position: ' + str(target))
+            self.get_logger().info('a target just invade chase zone, start ambush timer')
+            # self.target_position = target
+            return True    
 
         return False
 
     def ambush_to_standby_conditions(self):
-        self.get_logger().info('ambush timer: ' + str(self.target_invade_time))
-        if self.target_position[0] is not None:
-            if not self.chase_zone.contains(Point(self.target_position[0])):
-                self.get_logger().warn('target out of chase zone, back to standby')
-                self.target_position[1] = None
-                self.target_position[0] = None
-                self.target_invade_time = 0
-                return True
+        target = self.target_list.get(self.active_target_id)
 
-        if self.target_invade_time >= self.target_invade_time_threshold:
-            self.get_logger().warn('target invade time exceed threshold, back to standby')
-            self.target_position[1] = None
-            self.target_position[0] = None
+        if target is None or not self.chase_zone.contains(Point(target['pose'])): # back to standby if no target or target out of chase zone
+            self.get_logger().warn('target lost or out of chase zone, back to standby')
+            self.active_target_id = None
+            self.target_position = None
             self.target_invade_time = 0
             return True
 
-        self.target_invade_time += 1
+        if self.target_invade_time < self.target_invade_time_threshold: # counting
+            self.target_invade_time += 1
+
         return False
-    
+
     def ambush_to_chasing_conditions(self):
-        if self.target_position[0] is not None:
-            if self.chase_zone.contains(Point(self.target_position[0])):
-                self.get_logger().warn('target still in chase zone, start chasing')
-                self.target_position[1] = self.target_position[0]
-                self.target_position[0] = None
-                return True
+        target = self.target_list.get(self.active_target_id)
+
+        if (target is not None and self.chase_zone.contains(Point(target['pose'])) # target still in chase zone
+            and self.target_invade_time >= self.target_invade_time_threshold): # while ambush timer reached threshold, start chasing
+            self.target_position = target['pose']
+            self.target_invade_time = 0
+            return True
 
         return False
 
     def chasing_to_cancelling_conditions(self):
-        if self.target_position[0] is not None:
-            moved_distance = np.linalg.norm(np.array(self.target_position[0]) - np.array(self.target_position[1]))
-            if moved_distance >= self.target_threshold:
-                self.get_logger().info('target moved, distance: ' + str(moved_distance))
-                #self.target_position[1] = self.target_position[0]
-                #self.target_position[0] = None
-                return True
+        target = self.target_list.get(self.active_target_id)
+
+        if target is None: # cancel chase if target is lost
+            self.get_logger().warn('target lost, cancelling chase')
+            return True
+
+        moved_distance = np.linalg.norm(
+            np.array(target['pose']) - np.array(self.target_position)
+        )
+        if moved_distance >= self.target_threshold: # cancel chase if target moved beyond threshold
+            self.get_logger().info(f'target moved {moved_distance:.2f}m, cancelling chase')
+            return True
 
         return False
             
-
     def cancelling_to_chasing_conditions(self):
-        if len(self.cancelling_task_dic) == 0:
-            if self.target_position[0] is not None:
-                if self.chase_zone.contains(Point(self.target_position[0])):
-                    self.get_logger().warn('target still in chase zone')
-                    self.target_position[1] = self.target_position[0]
-                    self.target_position[0] = None
-                    return True
+        if self.cancelling_task_dic: # wait until all cancelling tasks are complete
+            return False
+
+        target = self.target_list.get(self.active_target_id)
+        if target is not None and self.chase_zone.contains(Point(target['pose'])): # back to chasing if target still in chase zone
+            self.target_position = target['pose']
+            return True
 
         return False
 
     def cancelling_to_standby_conditions(self):
-        if self.target_position[0] is not None:
-            if not self.chase_zone.contains(Point(self.target_position[0])):
-                self.get_logger().warn('target out of chase zone')
-                self.target_position[1] = None
-                self.target_position[0] = None
-                return True
+        if self.cancelling_task_dic: # wait until all cancelling tasks are complete
+            return False
+
+        target = self.target_list.get(self.active_target_id)
+        if target is None or not self.chase_zone.contains(Point(target['pose'])): # back to standby if target is out of chase zone or disappeared
+            self.active_target_id = None
+            self.target_position = None
+            return True
 
         return False
 
@@ -135,7 +175,7 @@ class ChaseStrategyCore:
 
         names = list(self.vertices_dict.keys()) #find closest two waypoints to target
         coordinates = np.array(list(self.vertices_dict.values()))
-        squared_distances = np.sum((coordinates - np.array(self.target_position[1])) ** 2, axis=1)
+        squared_distances = np.sum((coordinates - np.array(self.target_position)) ** 2, axis=1)
         # min_index = np.argmin(squared_distances)
         sorted_indices = np.argsort(squared_distances)
 

@@ -105,7 +105,20 @@ class chase_node_class(Node):
         self.timer = self.create_timer(timer_period, self.timer_callback)
 
         self.free_robot_list = []
+        # dictionary of ongoing tasks
+        # structure:
+        # task_id:
+        #   {
+        #    'robot_name': str,
+        #    'goal_place': str
+        #   }
         self.ongoing_task_dic = {} #{'task_id':{'robot_name','goal_place'},'task_id':{'robot_name','goal_place'}...}
+        # dictionary of ongoing tasks
+        # structure:
+        # task_id:
+        #   {
+        #    'cancel_request_id': str
+        #   }
         self.cancelling_task_dic = {} #{'task_id':'cancel_request_id',task_id':'cancel_request_id',task_id':'cancel_request_id'...}
 
         with open(self.nav_graph_file_path, 'r') as file: #openrmf nav graph yaml file path
@@ -114,7 +127,21 @@ class chase_node_class(Node):
         self.level_name = list(nav_graph_data['levels'].keys())[0]  
         self.vertices_dict = {vertex[2]['name']: [vertex[0], vertex[1]] for vertex in nav_graph_data['levels'][self.level_name]['vertices']}
         self.target_position = [None, None]
-        self.mmw_targets = {} #{target_id: {'pose': [x, y], 'is_chased': bool, 'last_seen': rclpy.time.Time}}
+        # dictionary of valid targets
+        # structure: 
+        # target_id: 
+        #   {
+        #    'pose': [x, y],
+        #    'is_chased': bool, 
+        #    'last_seen': rclpy.time.Time
+        #   }
+        self.mmw_targets = {} 
+        # dictionary of ignored targets
+        # structure: 
+        # {
+        #   target_id: last_seen
+        # }
+        self.ignored_target_ids = {}
 
         with open(self.boundary_map_file_path, 'r') as file: #rmf nav graph yaml file describing the chase zone boundary
             boundary_map_data = yaml.safe_load(file)
@@ -136,13 +163,15 @@ class chase_node_class(Node):
             free_robot_list = self.free_robot_list,
             ongoing_task_dic = self.ongoing_task_dic,
             cancelling_task_dic = self.cancelling_task_dic,
-            target_position = self.target_position,
+            # target_position = self.target_position,
+            target_list = self.mmw_targets,
             chase_task_requester = self.chase_task_requester,
             cancel_task_requester = self.cancel_task_requester
         )
 
         self.first_task_sent = False
         self.robot_positions = {}  # all known robots (free or busy): name -> [x, y]
+        
 #-----------------------------------------------------------------------------------#
     def fleet_state_callback(self, msg):
         # troble: sometime the fleet state msg will miss some robots' info, which 
@@ -185,14 +214,39 @@ class chase_node_class(Node):
                 if not exists: # new robot available, add to free robot list
                     self.free_robot_list.append(item)
 #-----------------------------------------------------------------------------------#
+    def cleanup_expired_targets(self):
+        now = self.get_clock().now()
+
+        target_timeout = Duration(seconds=10.0)
+        ignored_timeout = Duration(seconds=10.0)
+
+        expired_targets = [
+            target_id
+            for target_id, entry in self.mmw_targets.items()
+            if now - entry['last_seen'] > target_timeout # remove targets not seen within the timeout
+        ]
+        for target_id in expired_targets:
+            del self.mmw_targets[target_id]
+
+        expired_ignored = [
+            target_id
+            for target_id, last_seen in self.ignored_target_ids.items()
+            if now - last_seen > ignored_timeout # remove ignored targets not seen within the timeout
+        ]
+        for target_id in expired_ignored:
+            del self.ignored_target_ids[target_id]
+
+        if expired_targets or expired_ignored: # report the number of removed targets and ignored targets
+            self.get_logger().info(f"cleaned {len(expired_targets)} targets and {len(expired_ignored)} ignored targets")
+#-----------------------------------------------------------------------------------#
     def is_target_a_robot(self, pos):
         # detections coinciding with one of our own robots (free or busy) are not targets
         for name, rp in self.robot_positions.items():
             distance = np.linalg.norm(np.array(pos) - np.array(rp))
             if distance < self.robot_exclusion_radius:
-                self.get_logger().info(
-                    f'target {pos} is robot {name} (distance {distance:.2f}m < '
-                    f'{self.robot_exclusion_radius}m), ignored')
+                # self.get_logger().info(
+                #     f'target {pos} is robot {name} (distance {distance:.2f}m < '
+                #     f'{self.robot_exclusion_radius}m), ignored')
                 return True
         return False
 #-----------------------------------------------------------------------------------#
@@ -204,9 +258,16 @@ class chase_node_class(Node):
         self.get_logger().info('target: ' + str(self.target_position))
 #-----------------------------------------------------------------------------------#
     def get_mmw_target_callback(self, msg):
-        marker_positions = []
-        for marker in msg.markers:
-            pose_in = PoseStamped()
+        now = self.get_clock().now()
+        # marker_positions = []
+        for marker in msg.markers: # for every mmwave target
+            target_id = marker.id
+
+            if target_id in self.ignored_target_ids: # skip if in ignored list
+                self.ignored_target_ids[target_id] = now
+                continue
+
+            pose_in = PoseStamped() # transform marker pose to map frame
             pose_in.header = marker.header
             pose_in.pose = marker.pose
             try:
@@ -219,22 +280,30 @@ class chase_node_class(Node):
                     f'TF {marker.header.frame_id} -> {self.map_frame} failed: {e}')
                 continue
             pos = [pose_map.pose.position.x, pose_map.pose.position.y]
-            if self.is_target_a_robot(pos):
-                continue
-            marker_positions.append(pos)
-            target_id = marker.id
-            entry = self.mmw_targets.setdefault(target_id, {'expel': False})
-            entry['pose'] = pos
-            entry['last_seen'] = self.get_clock().now()
 
-        if not marker_positions:
-            return
-        self.target_position[0] = marker_positions[0]
+            is_new = target_id not in self.mmw_targets
+            if self.is_target_a_robot(pos) and is_new: # for a new target, add into ignore list if it is a robot
+                self.ignored_target_ids[target_id] = now
+                continue
+
+            # marker_positions.append(pos)
+            
+            entry = self.mmw_targets.setdefault(target_id, {'is_chased': False}) # add new valid target to target dict and initralize is_chased to False
+            entry['pose'] = pos
+            entry['last_seen'] = now
+
+        # if not marker_positions:
+        #     return
+        # self.target_position[0] = marker_positions[0]
         # self.get_logger().info('get mmw msg: ' + str(marker_positions[0]))
 #-----------------------------------------------------------------------------------#
     def timer_callback(self):
-        # self.get_logger().info('fsm state: ' + str(self.state)) # print status
-        self.get_logger().info('free list: ') # print status
+        self.cleanup_expired_targets()
+
+        self.get_logger().info('registered targets: ')
+        for target_id, entry in self.mmw_targets.items():
+            self.get_logger().info(f"{target_id}: {entry['pose']}, chased: {entry['is_chased']}")
+        self.get_logger().info('free robot list: ') # print status
         for item in self.free_robot_list:
             self.get_logger().info(item.name)
         self.get_logger().info(' ')
@@ -250,6 +319,8 @@ class chase_node_class(Node):
         self.get_logger().info('----------------------------------')
 
         self.strategy_core.strategy_update()
+
+        self.get_logger().info('----------------------------------')
 #-----------------------------------------------------------------------------------#
     def chase_task_requester(self, robot, fleet, starttime, places, rounds):
         # enable ros sim time
